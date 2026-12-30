@@ -47,6 +47,49 @@ DEFAULT_THRESHOLD = 20.0
 MAX_UNCOVERED_LOST = 10
 MAX_UNCOVERED_RATIO = 0.001
 MAX_UNCOVERED_PRINT = 100
+# 扩张异常守卫（2026-12-30 自用版新增）：缩水有守卫，扩张原来不限。
+# 上游被污染时典型形态是某分类被塞进大量条目（如把境外域名塞进 cn
+# 让它直连），单日扩张同时超过相对比例与绝对条数即失败、不发布。
+GROWTH_FAIL_PCT = 50.0
+GROWTH_FAIL_MIN = 500
+GROWTH_WARN_PCT = 10.0
+GROWTH_WARN_MIN = 500
+# 敏感域名翻转守卫：境外常用服务绝不能被 geosite:cn（直连）或
+# category-ads-all（拦截）覆盖；国内常用站绝不能被
+# geolocation-!cn（代理）覆盖。任一命中即失败、不发布。
+WATCH_FOREIGN = ["google.com", "youtube.com", "facebook.com", "x.com",
+                 "twitter.com", "openai.com", "chatgpt.com", "claude.ai",
+                 "github.com", "wikipedia.org", "telegram.org",
+                 "binance.com", "netflix.com"]
+WATCH_CN = ["taobao.com", "baidu.com", "qq.com", "alipay.com",
+            "bilibili.com", "jd.com", "163.com"]
+
+
+def watchlist_failures(geosite_dat: Path | None) -> list[str]:
+    """敏感域名翻转检查。dat 不可用时返回空（其他守卫 fail-closed）。"""
+    if geosite_dat is None or not geosite_dat.is_file():
+        print("警告: geosite.dat 不可用，跳过敏感域名翻转检查。")
+        return []
+    cats = parse_geosite(geosite_dat)
+    out: list[str] = []
+    for cat in ("cn", "category-ads-all"):
+        if cat in cats:
+            cov = Cover(cats[cat])
+            hit = [d for d in WATCH_FOREIGN if cov.covered(d)]
+            if hit:
+                out.append(f"geosite:{cat} 覆盖了境外敏感域名 {hit}，"
+                           "疑似上游数据污染")
+    if "geolocation-!cn" in cats:
+        cov = Cover(cats["geolocation-!cn"])
+        hit = [d for d in WATCH_CN if cov.covered(d)]
+        if hit:
+            out.append(f"geosite:geolocation-!cn 覆盖了国内敏感域名 {hit}，"
+                       "疑似上游数据污染")
+    for msg in out:
+        print(f"失败: {msg}")
+    if not out:
+        print("敏感域名翻转检查通过（境外站未进 cn/广告、国内站未进境外代理）")
+    return out
 
 
 def fail(msg: str) -> None:
@@ -175,16 +218,17 @@ def compare(prev_manifest: Path, current_counts: dict,
             max_uncovered: int = MAX_UNCOVERED_LOST,
             max_uncovered_ratio: float = MAX_UNCOVERED_RATIO) -> int:
     """按覆盖核对 + 数量阈值比对上一版。返回 0（通过/仅警告）或 1（失败）。"""
+    watch = watchlist_failures(geosite_dat)
     if not prev_manifest.is_file():
         print(f"警告: 上一版 manifest 缺失（{prev_manifest}），"
               "没有可比对的条目数，本次不做缩水比对、不阻塞。")
-        return 0
+        return 1 if watch else 0
     prev = json.loads(prev_manifest.read_text(encoding="utf-8"))
     prev_counts = prev.get("category_counts")
     if not prev_counts:
         print("警告: 上一版 manifest 里没有 category_counts 字段"
               "（旧版 Release），本次不做缩水比对、不阻塞。")
-        return 0
+        return 1 if watch else 0
     old_domains = new_domains = None
     old_geoip = new_geoip = None
     if prev_geosite_dat and prev_geosite_dat.is_file() \
@@ -195,7 +239,7 @@ def compare(prev_manifest: Path, current_counts: dict,
             and geoip_dat and geoip_dat.is_file():
         old_geoip = parse_geoip(prev_geoip_dat)
         new_geoip = parse_geoip(geoip_dat)
-    failures: list[str] = []
+    failures: list[str] = list(watch)
     # 新版 dat 的分类缓存（懒加载）：用于区分“上游真丢分类”与
     # “路由主动移除”。只有在某分类本版 counts 缺失时才解析。
     new_dat_cache: dict[str, dict | None] = {}
@@ -240,8 +284,21 @@ def compare(prev_manifest: Path, current_counts: dict,
                 continue
             shrink = (old - new) / old * 100
             if shrink <= 0:
-                print(f"提示: {kind}:{name} {old} → {new} 条"
-                      f"（{'扩张' if new > old else '不变'}，不限）")
+                growth_pct = (new - old) / old * 100
+                growth_n = new - old
+                if growth_pct > GROWTH_FAIL_PCT and growth_n > GROWTH_FAIL_MIN:
+                    msg = (f"{kind}:{name}: 单日扩张 {growth_pct:.1f}%"
+                           f"（{old} → {new} 条，+{growth_n}），"
+                           "超过扩张异常上限，疑似上游数据污染")
+                    print(f"失败: {msg}")
+                    failures.append(msg)
+                elif growth_pct > GROWTH_WARN_PCT and growth_n > GROWTH_WARN_MIN:
+                    print(f"警告: {kind}:{name} 单日扩张 {growth_pct:.1f}%"
+                          f"（{old} → {new} 条，+{growth_n}），"
+                          "幅度偏大，只警告、不失败")
+                else:
+                    print(f"提示: {kind}:{name} {old} → {new} 条"
+                          f"（{'扩张' if new > old else '不变'}）")
                 continue
             # 缩水：先做覆盖核对，能核对时数量阈值不再单独拦。
             can_cover = (old_domains is not None and new_domains is not None
@@ -301,7 +358,10 @@ def compare(prev_manifest: Path, current_counts: dict,
                 print(f"提示: 新增使用分类 {kind}:{name} "
                       f"（{current_counts[kind][name]} 条）")
     if failures:
-        print(f"check_category_counts.py: {len(failures)} 个分类未通过实质检查")
+        for msg in failures:
+            print(f"::error title=Geo 数据异常报警::{msg}")
+        print(f"check_category_counts.py: {len(failures)} 项未通过检查，"
+              "本次不发布（构建失败会触发 GitHub 邮件通知仓库所有者）")
         return 1
     print("check_category_counts.py: 比对通过"
           "（缩水均被新版承接或在阈值以内）")
